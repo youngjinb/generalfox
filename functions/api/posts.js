@@ -139,9 +139,36 @@ function mapNotionPageToPost(page) {
     date: readDateProp(dateProp, page.created_time),
     intro: readTextProp(introProp),
     thumbnail: readFileOrUrlProp(thumbProp, page.cover),
+    bodyImage: '',
     translation: readTextProp(translationProp),
     blocks: []
   };
+}
+
+async function fetchFirstBodyImage(pageId, token) {
+  try {
+    const url = new URL(`${NOTION_API_BASE}/blocks/${encodeURIComponent(pageId)}/children`);
+    url.searchParams.set('page_size', '50');
+    const res = await fetch(url.toString(), {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Notion-Version': NOTION_VERSION
+      }
+    });
+    if (!res.ok) return '';
+    const data = await res.json();
+    if (Array.isArray(data.results)) {
+      for (const b of data.results) {
+        if (b.type === 'image' && b.image) {
+          const imgUrl = b.image.type === 'external' ? b.image.external?.url : b.image.file?.url;
+          if (imgUrl) return imgUrl;
+        }
+      }
+    }
+  } catch (_e) {
+    // 본문 이미지 조회 실패 시 무시
+  }
+  return '';
 }
 
 async function fetchPageBlocks(pageId, token) {
@@ -221,6 +248,8 @@ export async function onRequestGet(context) {
       const pageData = await pageRes.json();
       const post = mapNotionPageToPost(pageData);
       post.blocks = await fetchPageBlocks(singlePostId, token);
+      const firstImgBlock = post.blocks.find((b) => b.type === 'image' && b.url);
+      if (firstImgBlock) post.bodyImage = firstImgBlock.url;
 
       return jsonResponse(
         { post },
@@ -248,9 +277,20 @@ export async function onRequestGet(context) {
     }
 
     const queryData = await queryRes.json();
-    const posts = (queryData.results || [])
+    const rawPosts = (queryData.results || [])
       .map(mapNotionPageToPost)
       .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+    // 각 노션 페이지 본문의 첫 번째 이미지를 병렬로 추출해 메인 카드용 bodyImage에 채움
+    const posts = await Promise.all(
+      rawPosts.map(async (post) => {
+        const firstBodyImg = await fetchFirstBodyImage(post.id, token);
+        return {
+          ...post,
+          bodyImage: firstBodyImg || post.thumbnail || ''
+        };
+      })
+    );
 
     return jsonResponse(
       { posts },
